@@ -30,8 +30,8 @@ jobs:
             tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
             node -v
             npm -v
-            npm install -g node-gyp@11.5.0
-            npm install node-pty@1.2.0-beta.10 --build-from-source
+            npm install -g node-gyp@12.2.0
+            npm install node-pty@1.2.0-beta.12 --build-from-source
 
           '
 
@@ -39,4 +39,4 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: node-pty-loong64
-        path: ./node_modules/node-pty/
+        path: ./node_modules/
