@@ -1,0 +1,39 @@
+name: pi-tui-loong64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 编译构建 (loong64)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: 检查代码
+      uses: actions/checkout@v4
+
+    - name: 设置 QEMU（loong64 模拟）
+      uses: docker/setup-qemu-action@v4
+
+    - name: 在 deepin-loong64 容器中编译
+      run: |
+        docker run --platform linux/loong64 \
+          -v "${{ github.workspace }}:/workspace" \
+          -w /workspace \
+          linuxdeepin/deepin:crimson-loong64-v1.6.0 \
+          bash -c '
+            set -e
+
+            apt update && apt install -y build-essential libxcb1-dev unzip
+            unzip pi-tui-native.zip
+            cd pi-tui-native
+            CC=gcc bash ./linux/build.sh
+            cd ..
+            
+          '
+
+    - name: 上传构建产物
+      uses: actions/upload-artifact@v4
+      with:
+        name: pi-tui-loong64
+        path: ./pi-tui-native
