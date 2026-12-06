@@ -31,7 +31,7 @@ jobs:
             node -v
             npm -v
             npm install -g node-gyp@11.5.0
-            npm install msgpackr-extract@3.0.4 --build-from-source
+            npm install msgpackr-extract@3.0.7 --build-from-source
           '
 
     - name: 上传构建产物
