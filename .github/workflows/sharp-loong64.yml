@@ -1,42 +1,318 @@
 name: sharp-loong64
 
+# 目标：在龙架构（loong64）上产出
+#   1) sharp 原生模块 sharp-linux-loong64-<sharp_ver>.node（NAPI v9，ABI 与架构绑定、与 Node 小版本无关）
+#   2) 配套的 libvips-cpp.so.42 / libvips.so.42（源码编译，rpath 指向 $ORIGIN，可随包分发）
+#   3) 可直接替换 node_modules/sharp 的完整包，以及打好的 tar.gz
+#
+# 构建链路说明：
+#   sharp 0.35 起取消了 install 脚本，原生模块通过 `node install/build.js` 触发
+#   `node-gyp rebuild --directory=src`；binding.gyp 在编译期用 pkg-config 链接 libvips-cpp，
+#   因此必须先有 >= config.libvips（0.35.5 为 8.18.7）的 libvips。
+#   这里用 SHARP_FORCE_GLOBAL_LIBVIPS=1 走"全局 libvips"分支，编译完再用 patchelf 补 rpath，
+#   让产物脱离系统 libvips 也能加载。
+
 on:
   workflow_dispatch:
+    inputs:
+      node_version:
+        description: 'Node.js 版本（unofficial-builds loong64）'
+        required: false
+        default: '22.21.1'
+      sharp_version:
+        description: 'sharp 版本'
+        required: false
+        default: '0.35.5'
+      libvips_version:
+        description: 'libvips 版本（必须 >= sharp 的 config.libvips）'
+        required: false
+        default: '8.18.8'
+      upload_node_runtime:
+        description: '是否把 Node.js 运行时一并上传为产物'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sharp-loong64-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: 编译构建 (loong64)
+    name: 编译 libvips + sharp (loong64)
     runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      # 注意：job 级 env 里不能用 inputs 上下文，这里统一走 github.event.inputs
+      NODE_VERSION: ${{ github.event.inputs.node_version || '22.21.1' }}
+      SHARP_VERSION: ${{ github.event.inputs.sharp_version || '0.35.5' }}
+      VIPS_VERSION: ${{ github.event.inputs.libvips_version || '8.18.8' }}
+      UPLOAD_NODE_RUNTIME: ${{ github.event.inputs.upload_node_runtime || 'false' }}
+      IMAGE: linuxdeepin/deepin:crimson-loong64-v1.6.0
 
     steps:
     - name: 检查代码
       uses: actions/checkout@v4
+      with:
+        fetch-depth: 1
 
     - name: 设置 QEMU（loong64 模拟）
-      uses: docker/setup-qemu-action@v4
+      uses: docker/setup-qemu-action@v3
+
+    - name: 生成容器内构建脚本
+      run: |
+        mkdir -p .ci
+        cat > .ci/build-sharp-loong64.sh <<'EOS'
+        #!/usr/bin/env bash
+        # 在 loong64 容器内：装 Node.js -> 源码编 libvips -> 源码编 sharp -> 打包 + 冒烟测试
+        set -euo pipefail
+
+        : "${NODE_VERSION:?}" "${SHARP_VERSION:?}" "${VIPS_VERSION:?}"
+
+        PREFIX=/usr/local
+        BUILD=/build
+        OUT=/workspace/out
+        SHARP_DIR="${BUILD}/sharp/package"
+
+        log() { printf '\n\033[1m=== %s ===\033[0m\n' "$*"; }
+
+        log "0/7 环境信息"
+        uname -m
+        grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release || true
+        echo "cpu=$(nproc)"
+
+        export DEBIAN_FRONTEND=noninteractive
+
+        log "1/7 安装工具链"
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          build-essential ca-certificates curl xz-utils git pkg-config cmake ninja-build \
+          python3 python3-setuptools patchelf binutils file
+        # meson 优先用发行版包（快），仓库没有再用 pip 装
+        apt-get install -y --no-install-recommends meson >/dev/null 2>&1 || true
+        if ! command -v meson >/dev/null 2>&1; then
+          apt-get install -y --no-install-recommends python3-pip >/dev/null 2>&1 || true
+          python3 -m pip install --break-system-packages meson 2>/dev/null || python3 -m pip install meson
+        fi
+        meson --version
+
+        log "1.1/7 安装 libvips 依赖（缺包自动降级，对应格式会被 meson 关闭）"
+        for pkg in \
+          libglib2.0-dev libexpat1-dev libjpeg-dev libpng-dev libwebp-dev libtiff-dev \
+          libheif-dev libexif-dev liblcms2-dev libfftw3-dev liborc-0.4-dev \
+          libpango1.0-dev librsvg2-dev libgif-dev libimagequant-dev libspng-dev \
+          libjxl-dev libarchive-dev libcfitsio-dev ; do
+          if apt-get install -y --no-install-recommends "$pkg" >/dev/null 2>&1 ; then
+            echo "  ok  $pkg"
+          else
+            echo "  --  $pkg 不可用，跳过"
+          fi
+        done
+
+        log "2/7 安装 Node.js ${NODE_VERSION} (loong64)"
+        curl -fsSL --retry 3 --retry-delay 5 \
+          "https://unofficial-builds.nodejs.org/download/release/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-loong64.tar.xz" \
+          -o /tmp/node.tar.xz
+        tar -xJf /tmp/node.tar.xz -C "${PREFIX}" --strip-components=1
+        node -v && npm -v
+        test "$(node -p 'process.arch')" = "loong64" || { echo "架构不是 loong64"; exit 1; }
+
+        # node-gyp 需要 common.gypi + include/node，二进制包里没有，单独取 headers 包
+        mkdir -p /opt/node-headers
+        curl -fsSL --retry 3 --retry-delay 5 \
+          "https://unofficial-builds.nodejs.org/download/release/v${NODE_VERSION}/node-v${NODE_VERSION}-headers.tar.gz" \
+          -o /tmp/node-headers.tar.gz
+        tar -xzf /tmp/node-headers.tar.gz -C /opt/node-headers --strip-components=1
+        test -f /opt/node-headers/common.gypi && test -d /opt/node-headers/include/node
+
+        log "3/7 取 sharp ${SHARP_VERSION} 源码包，并读取 libvips 版本下限"
+        mkdir -p "${BUILD}/sharp" && cd "${BUILD}/sharp"
+        npm pack "sharp@${SHARP_VERSION}" --silent >/dev/null
+        tar -xzf sharp-*.tgz
+        MIN_VIPS=$(node -p "require('./package/package.json').config.libvips" | tr -dc '0-9.')
+        echo "sharp 要求 libvips >= ${MIN_VIPS}"
+
+        log "4/7 源码编译 libvips ${VIPS_VERSION}"
+        mkdir -p "${BUILD}/vips" && cd "${BUILD}/vips"
+        curl -fsSL --retry 3 --retry-delay 5 \
+          "https://github.com/libvips/libvips/releases/download/v${VIPS_VERSION}/vips-${VIPS_VERSION}.tar.xz" \
+          -o vips.tar.xz
+        tar -xJf vips.tar.xz --strip-components=1
+
+        # 与 sharp-libvips 官方配置对齐，但依赖用发行版包、只编 vips 自身（QEMU 下把全静态链路的数小时压到几十分钟）
+        meson setup _build \
+          --prefix="${PREFIX}" \
+          --libdir=lib \
+          --buildtype=release \
+          --default-library=shared \
+          -Db_lto=false \
+          -Dcpp_link_args="-Wl,-z,nodelete" \
+          -Dintrospection=disabled \
+          -Dvapi=false \
+          -Ddocs=false \
+          -Dcpp-docs=false \
+          -Dmodules=disabled \
+          -Dexamples=false \
+          -Dtests=false \
+          -Dtools=false \
+          -Dman=false \
+          -Dpo=false \
+          -Dauto_features=enabled \
+          -Dmagick=disabled \
+          -Dmatio=disabled \
+          -Dnifti=disabled \
+          -Dopenexr=disabled \
+          -Dopenslide=disabled \
+          -Dpdfium=disabled \
+          -Dpoppler=disabled \
+          -Draw=disabled \
+          -Dcfitsio=disabled \
+          -Danalyze=false \
+          -Dppm=false \
+          -Dradiance=false \
+          -Dqoi=false
+
+        meson compile -C _build -j "$(nproc)"
+        meson install -C _build --tag runtime,devel
+        ldconfig
+
+        VIPS_ABI=$(pkg-config --modversion vips-cpp)
+        echo "已安装 libvips-cpp ${VIPS_ABI}"
+        dpkg --compare-versions "${VIPS_ABI}" ge "${MIN_VIPS}" \
+          || { echo "libvips ${VIPS_ABI} 低于 sharp 要求的 ${MIN_VIPS}"; exit 1; }
+        pkg-config --libs vips-cpp
+
+        log "5/7 源码编译 sharp 原生模块"
+        cd "${SHARP_DIR}"
+        # 只装运行时依赖 + 编译期需要的两个包，避免拉入 biome/tsd 等 devDependencies
+        npm install --no-save --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund \
+          "node-addon-api@^8.9.2" "node-gyp@^12.4.0"
+        export PATH="${SHARP_DIR}/node_modules/.bin:${PATH}"
+        # 用本地 headers 目录，避免 node-gyp 去 nodejs.org 找 loong64 的 headers
+        export npm_config_nodedir=/opt/node-headers
+
+        SHARP_FORCE_GLOBAL_LIBVIPS=1 \
+        PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" \
+        node install/build.js
+
+        ADDON=$(ls src/build/Release/sharp-*.node | head -n 1)
+        echo "产物: ${ADDON}"
+        readelf -d "${ADDON}" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+
+        log "6/7 组装可分发的包（rpath 指向包内 lib/）"
+        mkdir -p "${SHARP_DIR}/lib" "${OUT}/sharp" "${OUT}/libvips-linux-loong64/lib"
+        cp -a "${PREFIX}"/lib/libvips*.so* "${SHARP_DIR}/lib/"
+        cp -a "${PREFIX}"/lib/libvips*.so* "${OUT}/libvips-linux-loong64/lib/"
+
+        # addon 位于 <pkg>/src/build/Release/，向上三级就是包根，故 lib/ 可被定位
+        patchelf --set-rpath '$ORIGIN:$ORIGIN/../../../lib' "${ADDON}"
+        for f in "${SHARP_DIR}"/lib/*.so* "${OUT}"/libvips-linux-loong64/lib/*.so* ; do
+          if [ -L "$f" ]; then continue; fi
+          patchelf --set-rpath '$ORIGIN' "$f"
+        done
+
+        readelf -d "${ADDON}" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+        ls -l "${SHARP_DIR}/lib"
+
+        log "6.1/7 冒烟测试（先把系统 libvips 挪走，验证 rpath 真的生效）"
+        mkdir -p /tmp/vips-hidden
+        mv "${PREFIX}"/lib/libvips*.so* /tmp/vips-hidden/
+        ldconfig
+
+        cat > /tmp/smoke.cjs <<'JS'
+        const sharp = require('/build/sharp/package');
+        const pkg = require('/build/sharp/package/package.json');
+        console.log(`sharp ${pkg.version} | libvips ${sharp.versions.vips} | ${process.arch}`);
+
+        const input = () => sharp({
+          create: { width: 64, height: 48, channels: 3, background: { r: 200, g: 40, b: 40 } }
+        });
+
+        (async () => {
+          const result = {};
+          for (const fmt of ['jpeg', 'png', 'webp', 'tiff', 'gif', 'avif', 'heif', 'jp2']) {
+            try {
+              const buf = await input().toFormat(fmt).toBuffer();
+              result[fmt] = `ok ${buf.length}B`;
+            } catch (err) {
+              result[fmt] = `skip ${err.message.split('\n')[0]}`;
+            }
+          }
+          console.log(result);
+
+          const svg = Buffer.from(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">' +
+            '<circle cx="20" cy="20" r="18" fill="#0af"/></svg>'
+          );
+          const png = await sharp(svg).resize(20, 20).png().toBuffer();
+          console.log(`svg -> png ok ${png.length}B`);
+
+          const jpeg = await input().jpeg({ quality: 80 }).toBuffer();
+          const out = await sharp(jpeg).rotate().resize(32).toBuffer({ resolveWithObject: true });
+          console.log(`pipeline ok ${out.info.width}x${out.info.height} ${out.info.format}`);
+
+          if (!String(result.jpeg).startsWith('ok') || !String(result.png).startsWith('ok')) {
+            throw new Error('基础格式（jpeg/png）不可用');
+          }
+          console.log('SMOKE TEST PASSED');
+        })().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        JS
+
+        node /tmp/smoke.cjs | tee "${OUT}/smoke-test.log"
+
+        mv /tmp/vips-hidden/* "${PREFIX}"/lib/ && ldconfig
+
+        log "7/7 打包"
+        # 清掉 node-gyp 的中间产物与编译期依赖，产物里只留运行时需要的东西
+        rm -rf src/build/Release/obj.target src/build/Release/obj src/build/Release/*.o
+        rm -rf node_modules/node-gyp node_modules/node-addon-api node_modules/.bin
+        cp -a "${SHARP_DIR}/." "${OUT}/sharp/"
+        cp "${ADDON}" "${OUT}/" 2>/dev/null || true
+        {
+          echo "sharp        : ${SHARP_VERSION}"
+          echo "libvips-cpp  : $(pkg-config --modversion vips-cpp)"
+          echo "node         : $(node -v) ($(node -p 'process.arch'))"
+          echo "vips features: $(PKG_CONFIG_PATH=${PREFIX}/lib/pkgconfig pkg-config --variable=vips_configure_args vips 2>/dev/null || echo n/a)"
+        } > "${OUT}/versions.txt"
+
+        if [ "${UPLOAD_NODE_RUNTIME}" = "true" ]; then
+          cp /tmp/node.tar.xz "${OUT}/node-v${NODE_VERSION}-linux-loong64.tar.xz"
+        fi
+
+        cd "${OUT}"
+        tar czf "sharp-${SHARP_VERSION}-linux-loong64.tar.gz" sharp libvips-linux-loong64 versions.txt smoke-test.log
+        chmod -R a+rX "${OUT}"
+        du -sh "${OUT}"/*
+        EOS
+        chmod +x .ci/build-sharp-loong64.sh
 
     - name: 在 deepin-loong64 容器中编译
       run: |
-        docker run --platform linux/loong64 \
+        docker run --rm --platform linux/loong64 \
           -v "${{ github.workspace }}:/workspace" \
           -w /workspace \
-          linuxdeepin/deepin:crimson-loong64-v1.6.0 \
-          bash -c '
-            set -e
+          -e NODE_VERSION \
+          -e SHARP_VERSION \
+          -e VIPS_VERSION \
+          -e UPLOAD_NODE_RUNTIME \
+          "$IMAGE" \
+          bash /workspace/.ci/build-sharp-loong64.sh
 
-            apt update && apt upgrade -y
-            apt install -y build-essential libssl-dev pkg-config python3 python3-setuptools ca-certificates curl xz-utils cmake
-            curl -fsSL "https://unofficial-builds.nodejs.org/download/release/v22.21.1/node-v22.21.1-linux-loong64.tar.xz" -o /tmp/node.tar.xz
-            tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
-            node -v
-            npm -v
-
-            npm install -g node-gyp@12.2.0
-            npm install sharp@0.35.5 --build-from-source --ignore-scripts
-          '
+    - name: 产物清单
+      run: |
+        ls -lR out | head -60
 
     - name: 上传构建产物
       uses: actions/upload-artifact@v4
       with:
-        name: sharp-loong64
-        path: ./node_modules
+        name: sharp-${{ github.event.inputs.sharp_version || '0.35.5' }}-linux-loong64
+        path: out/
+        if-no-files-found: error
+        retention-days: 30
