@@ -105,7 +105,7 @@ jobs:
           libglib2.0-dev libexpat1-dev libjpeg-dev libpng-dev libwebp-dev libtiff-dev \
           libheif-dev libexif-dev liblcms2-dev libfftw3-dev liborc-0.4-dev \
           libpango1.0-dev librsvg2-dev libgif-dev libimagequant-dev libspng-dev \
-          libjxl-dev libarchive-dev libcfitsio-dev ; do
+          libjxl-dev libarchive-dev gettext ; do
           if apt-get install -y --no-install-recommends "$pkg" >/dev/null 2>&1 ; then
             echo "  ok  $pkg"
           else
@@ -143,38 +143,68 @@ jobs:
           -o vips.tar.xz
         tar -xJf vips.tar.xz --strip-components=1
 
-        # 与 sharp-libvips 官方配置对齐，但依赖用发行版包、只编 vips 自身（QEMU 下把全静态链路的数小时压到几十分钟）
-        meson setup _build \
-          --prefix="${PREFIX}" \
-          --libdir=lib \
-          --buildtype=release \
-          --default-library=shared \
-          -Db_lto=false \
-          -Dcpp_link_args="-Wl,-z,nodelete" \
-          -Dintrospection=disabled \
-          -Dvapi=false \
-          -Ddocs=false \
-          -Dcpp-docs=false \
-          -Dmodules=disabled \
-          -Dexamples=false \
-          -Dtests=false \
-          -Dtools=false \
-          -Dman=false \
-          -Dpo=false \
-          -Dauto_features=enabled \
-          -Dmagick=disabled \
-          -Dmatio=disabled \
-          -Dnifti=disabled \
-          -Dopenexr=disabled \
-          -Dopenslide=disabled \
-          -Dpdfium=disabled \
-          -Dpoppler=disabled \
-          -Draw=disabled \
-          -Dcfitsio=disabled \
-          -Danalyze=false \
-          -Dppm=false \
-          -Dradiance=false \
-          -Dqoi=false
+        # libvips 的可选开关在不同分支上并不一致：
+        #   8.18.x 没有 man/po/tests/tools/qoi（这些子目录是无条件构建的）
+        #   8.19.0 才把它们变成选项
+        # 直接照抄官方脚本的 -D 列表会在 8.18 上报 "Unknown options"，
+        # 所以这里按源码自带的 meson_options.txt 动态拼参数，任何版本都不会踩雷。
+        add_opt() {
+          local name=$1 value=$2
+          if grep -qF "option('${name}'" meson_options.txt ; then
+            MESON_OPTS+=("-D${name}=${value}")
+          else
+            echo "  --  ${name} 在本版本没有独立开关，跳过"
+          fi
+        }
+        # 无条件 subdir 的版本：把不需要的子目录注释掉（po 需要 gettext 工具链，test 是 shell 用例）
+        drop_subdir() {
+          local dir=$1
+          if grep -qxF "subdir('${dir}')" meson.build ; then
+            sed -i "s|^subdir('${dir}')|#&|" meson.build
+            echo "  --  注释掉 subdir('${dir}')"
+          fi
+        }
+        drop_subdir po
+        drop_subdir test
+        drop_subdir fuzz
+
+        MESON_OPTS=(
+          --prefix="${PREFIX}"
+          --libdir=lib
+          --buildtype=release
+          --default-library=shared
+          -Db_lto=false
+          "-Dcpp_link_args=-Wl,-z,nodelete"
+          -Dintrospection=disabled
+          -Dvapi=false
+          -Ddocs=false
+          -Dcpp-docs=false
+          -Dmodules=disabled
+          -Dexamples=false
+          # auto = 有依赖就启用、缺依赖安静关闭（enabled 会因为缺包直接报错）
+          -Dauto_features=auto
+        )
+        add_opt tests false
+        add_opt tools false
+        add_opt man false
+        add_opt po false
+        add_opt fuzz false
+        add_opt qoi false
+        add_opt analyze false
+        add_opt ppm false
+        add_opt radiance false
+        add_opt magick disabled
+        add_opt matio disabled
+        add_opt nifti disabled
+        add_opt openexr disabled
+        add_opt openslide disabled
+        add_opt pdfium disabled
+        add_opt poppler disabled
+        add_opt raw disabled
+        add_opt cfitsio disabled
+        echo "meson 参数: ${MESON_OPTS[*]}"
+
+        meson setup _build "${MESON_OPTS[@]}"
 
         meson compile -C _build -j "$(nproc)"
         meson install -C _build --tag runtime,devel
