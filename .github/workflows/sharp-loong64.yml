@@ -218,10 +218,31 @@ jobs:
 
         log "5/7 源码编译 sharp 原生模块"
         cd "${SHARP_DIR}"
-        # 只装运行时依赖 + 编译期需要的两个包，避免拉入 biome/tsd 等 devDependencies
-        npm install --no-save --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund \
+
+        # 先装 sharp 自身的 3 个运行时依赖（@img/colour / detect-libc / semver）
+        npm install --no-save --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
+
+        # node-addon-api / node-gyp 装到独立前缀。
+        # 原因：sharp 的 package.json 把这两个包写在 devDependencies 里，在 sharp 目录执行
+        # `npm i --omit=dev node-addon-api node-gyp` 时，npm 会把它们按 dev 归类一起 omit 掉，
+        # 只装下 3 个运行时依赖，install/build.js 随即报
+        # "Please add node-addon-api to your dependencies"。
+        # 装到独立前缀再软链回来，就绕开了这条 npm 语义。
+        DEPS_PREFIX=/opt/sharp-build-deps
+        npm install -g --prefix "${DEPS_PREFIX}" --ignore-scripts --no-audit --no-fund \
           "node-addon-api@^8.9.2" "node-gyp@^12.4.0"
-        export PATH="${SHARP_DIR}/node_modules/.bin:${PATH}"
+
+        export PATH="${DEPS_PREFIX}/bin:${PATH}"
+        export NODE_PATH="${DEPS_PREFIX}/lib/node_modules"
+        # 再软链进 sharp 包，保证 gyp 在 src/ 下调 require('node-addon-api') 也能找到
+        mkdir -p "${SHARP_DIR}/node_modules"
+        ln -sfn "${DEPS_PREFIX}/lib/node_modules/node-addon-api" "${SHARP_DIR}/node_modules/node-addon-api"
+        ln -sfn "${DEPS_PREFIX}/lib/node_modules/node-gyp"      "${SHARP_DIR}/node_modules/node-gyp"
+
+        node -p "'node-addon-api ' + require('node-addon-api/package.json').version"
+        node -p "'node-gyp ' + require('node-gyp/package.json').version"
+        command -v node-gyp
+
         # 用本地 headers 目录，避免 node-gyp 去 nodejs.org 找 loong64 的 headers
         export npm_config_nodedir=/opt/node-headers
 
