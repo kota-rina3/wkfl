@@ -102,6 +102,36 @@ jobs:
             rustc -vV
             cargo -V
 
+            echo "==== 2.5 链接器兼容层 ===="
+            # 新版 rustc 在 *-linux-gnu 目标上会无条件给链接器追加 -Wl,--no-rosegment。
+            # 那是 lld 的选项，deepin crimson 自带的 GNU ld(bfd) 不认识，
+            # 于是第一个 build script（libc）链接时就报 "unrecognized option"，整个构建 101 退出。
+            # 这里用一层 cc 包装器把这枚参数滤掉：它只影响 PT_LOAD 段布局（保持 R E 合并），
+            # 去掉对功能无影响。CC 与 PATH 都指向包装器，保证 rustc 的链接驱动
+            # 和 cc crate 编译 pcre2 的 C 代码走同一条路。
+            CCWRAP=/usr/local/lib/rg-ccwrap
+            sudo mkdir -p "$CCWRAP"
+            {
+              echo "#!/bin/bash"
+              echo "args=()"
+              echo "for a in \"\$@\"; do"
+              echo "  case \"\$a\" in"
+              echo "    -Wl,--no-rosegment|--no-rosegment) ;;"
+              echo "    *) args+=(\"\$a\") ;;"
+              echo "  esac"
+              echo "done"
+              echo "exec /usr/bin/cc \"\${args[@]}\""
+            } | sudo tee "$CCWRAP/cc" > /dev/null
+            sudo chmod 755 "$CCWRAP/cc"
+            export CC="$CCWRAP/cc"
+            export PATH="$CCWRAP:$PATH"
+            echo "CC=$CC"
+            ld --version | head -1
+            # 自检：包装器必须能滤掉该参数且仍能正常出可执行文件
+            printf "int main(void){return 0;}\n" > /tmp/probe.c
+            cc -Wl,--no-rosegment -o /tmp/probe /tmp/probe.c && /tmp/probe \
+              && echo "链接器兼容层自检通过"
+
             echo "==== 3. 准备 ripgrep 源码 ===="
             # 工作区本身就是 ripgrep（含补丁的 fork）时直接用，否则克隆指定 tag
             if [ -f /workspace/Cargo.toml ] && [ -d /workspace/crates/core ]; then
