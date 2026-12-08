@@ -1,0 +1,254 @@
+name: ripgrep-loong64
+
+# 为 LoongArch64（龙芯 / Deepin 25）编译 ripgrep 二进制。
+#
+# 背景：
+#   @vscode/ripgrep 只是一个「下载 + 路径解析」的壳（无 postinstall、无运行时联网），
+#   真实二进制来自 microsoft/ripgrep-prebuilt 的 release 资产，命名形如
+#   ripgrep-v15.0.1-<target>.tar.gz；build/platforms.js 的 Linux 目标只有
+#   x64 / arm64 / arm / ppc64 / riscv64 / s390x / ia32，没有 loong64，
+#   所以龙芯版必须自行交叉（此处为原生）编译。
+#
+# 产物：
+#   1. ripgrep-v<TAG>-loongarch64-unknown-linux-gnu.tar.gz   —— 对齐 prebuilt 命名，
+#      可直接替换/追加到自己的 ripgrep-prebuilt 分支；sha256 与上游一致格式。
+#   2. vscode-ripgrep/bin/linux-loong64/rg                  —— 直接塞进
+#      @vscode/ripgrep 的 bin/ 目录即可被 lib/index.js 的 rgPath 解析
+#      （Node 在龙芯上报 process.arch === "loong64"）。
+#
+# 关于 musl：loongarch64-unknown-linux-musl 在 Rust 里仍是 Tier 3（无预编译 std），
+#   在容器内搭 musl 交叉链成本高、收益低，故默认走 GNU 动态链接（依赖 glibc），
+#   glibc 版本与 deepin crimson 一致即满足目标机 Deepin 25 运行需求。
+
+on:
+  workflow_dispatch:
+    inputs:
+      rg_tag:
+        description: ripgrep 版本标签（@vscode/ripgrep v15.0.1 对应源码为 15.0.0；可选 16.0.0，需 rustc >= 1.96）
+        required: true
+        default: "15.0.0"
+      rg_repo:
+        description: ripgrep 源码仓库（可换成自己的 fork 以携带补丁）
+        required: true
+        default: "BurntSushi/ripgrep"
+      static_link:
+        description: 尝试 glibc 静态链接（失败自动回退动态链接）
+        type: boolean
+        default: false
+
+env:
+  TARGET: loongarch64-unknown-linux-gnu
+
+jobs:
+  build:
+    name: 编译构建 (loong64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+    - name: 检查代码
+      uses: actions/checkout@v4
+
+    - name: 设置 QEMU（loong64 模拟）
+      uses: docker/setup-qemu-action@v4
+
+    - name: 缓存 cargo registry
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/.cargo-home/registry
+        key: cargo-registry-loong64-${{ inputs.rg_tag }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-loong64-${{ inputs.rg_tag }}-
+          cargo-registry-loong64-
+
+    - name: 在 deepin-loong64 容器中编译 ripgrep
+      env:
+        RG_TAG: ${{ inputs.rg_tag }}
+        RG_REPO: ${{ inputs.rg_repo }}
+        STATIC_LINK: ${{ inputs.static_link && '1' || '0' }}
+      run: |
+        docker run --platform linux/loong64 \
+          -v "${{ github.workspace }}:/workspace" \
+          -e RG_TAG -e RG_REPO -e STATIC_LINK \
+          -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+          -w /workspace \
+          linuxdeepin/deepin:crimson-loong64-v1.6.0 \
+          bash -c '
+            set -euo pipefail
+
+            # 缓存目录落在挂载卷上，宿主机侧路径为 ${{ github.workspace }}/.cargo-home
+            export CARGO_HOME=/workspace/.cargo-home
+            export CARGO_TERM_COLOR=never
+            mkdir -p "$CARGO_HOME"
+
+            echo "==== 0. 环境信息 ===="
+            uname -m
+            head -3 /etc/os-release
+            echo "PAGESIZE=$(getconf PAGESIZE)"
+
+            echo "==== 1. 安装构建依赖 ===="
+            sudo apt update
+            sudo apt install -y build-essential pkg-config curl ca-certificates \
+              git cmake xz-utils file binutils
+
+            echo "==== 2. 安装 Rust 工具链 ===="
+            # rustup 自动识别 loongarch64-unknown-linux-gnu 宿主，
+            # stable 远高于 ripgrep 15 的 MSRV 1.85（edition 2024）
+            if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
+            . "$CARGO_HOME/env"
+            rustc -vV
+            cargo -V
+
+            echo "==== 2.5 链接器兼容层 ===="
+            # 新版 rustc 在 *-linux-gnu 目标上会无条件给链接器追加 -Wl,--no-rosegment。
+            # 那是 lld 的选项，deepin crimson 自带的 GNU ld(bfd) 不认识，
+            # 于是第一个 build script（libc）链接时就报 "unrecognized option"，整个构建 101 退出。
+            # 这里用一层 cc 包装器把这枚参数滤掉：它只影响 PT_LOAD 段布局（保持 R E 合并），
+            # 去掉对功能无影响。CC 与 PATH 都指向包装器，保证 rustc 的链接驱动
+            # 和 cc crate 编译 pcre2 的 C 代码走同一条路。
+            CCWRAP=/usr/local/lib/rg-ccwrap
+            sudo mkdir -p "$CCWRAP"
+            {
+              echo "#!/bin/bash"
+              echo "args=()"
+              echo "for a in \"\$@\"; do"
+              echo "  case \"\$a\" in"
+              echo "    -Wl,--no-rosegment|--no-rosegment) ;;"
+              echo "    *) args+=(\"\$a\") ;;"
+              echo "  esac"
+              echo "done"
+              echo "exec /usr/bin/cc \"\${args[@]}\""
+            } | sudo tee "$CCWRAP/cc" > /dev/null
+            sudo chmod 755 "$CCWRAP/cc"
+            export CC="$CCWRAP/cc"
+            export PATH="$CCWRAP:$PATH"
+            echo "CC=$CC"
+            ld --version | head -1
+            # 自检：包装器必须能滤掉该参数且仍能正常出可执行文件
+            printf "int main(void){return 0;}\n" > /tmp/probe.c
+            cc -Wl,--no-rosegment -o /tmp/probe /tmp/probe.c && /tmp/probe \
+              && echo "链接器兼容层自检通过"
+
+            echo "==== 3. 准备 ripgrep 源码 ===="
+            # 工作区本身就是 ripgrep（含补丁的 fork）时直接用，否则克隆指定 tag
+            if [ -f /workspace/Cargo.toml ] && [ -d /workspace/crates/core ]; then
+              SRC=/workspace
+              echo "使用工作区内的 ripgrep 源码"
+            else
+              SRC=/workspace/rg-src
+              rm -rf "$SRC"
+              git clone --depth 1 --branch "$RG_TAG" "https://github.com/${RG_REPO}.git" "$SRC"
+            fi
+            cd "$SRC"
+            echo "源码提交: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+            echo "==== 4. 编译（release + pcre2，静态编译 pcre2） ===="
+            # PCRE2_SYS_STATIC=1 让 pcre2-sys 编译内置源码，避免链接系统 libpcre2
+            # GNU 目标默认不启用 tikv-jemallocator，因此不存在 16K 页大小坑
+            export PCRE2_SYS_STATIC=1
+            BUILD_ARGS=(--release --features pcre2)
+
+            if [ "$STATIC_LINK" = "1" ]; then
+              if RUSTFLAGS="-C target-feature=+crt-static" cargo build "${BUILD_ARGS[@]}"; then
+                echo "静态链接成功"
+              else
+                echo "静态链接失败（缺少 glibc 静态库），回退动态链接"
+                cargo build "${BUILD_ARGS[@]}"
+              fi
+            else
+              cargo build "${BUILD_ARGS[@]}"
+            fi
+
+            BIN=target/release/rg
+            test -x "$BIN"
+
+            echo "==== 5. 验证产物 ===="
+            strip "$BIN" || true
+            file "$BIN"
+            (ldd "$BIN" 2>&1 || true) | head -10
+            "$BIN" --version
+
+            # 功能冒烟：默认引擎、PCRE2 独占语法（后行断言）、JSON 输出
+            printf "abc-123-xyz\n" > /tmp/sample.txt
+            echo "--- 默认引擎 ---"
+            "$BIN" "123" /tmp/sample.txt
+            echo "--- PCRE2 后行断言 ---"
+            "$BIN" --pcre2 "(?<=abc-)\d+" /tmp/sample.txt
+            echo "--- JSON 输出（vscode 走这条路径） ---"
+            "$BIN" --json "abc" /tmp/sample.txt | head -3
+
+            echo "==== 6. 打包 ===="
+            OUT=/workspace/out
+            rm -rf "$OUT"
+            mkdir -p "$OUT/pkg" "$OUT/vscode-ripgrep/bin/linux-loong64"
+
+            NAME="ripgrep-v${RG_TAG}-${TARGET}"
+            cp "$BIN" "$OUT/pkg/rg"
+            # 与上游资产保持一致：压缩包内只有单个 rg 条目
+            tar czf "$OUT/${NAME}.tar.gz" -C "$OUT/pkg" rg
+            [ -f LICENSE ] && cp LICENSE "$OUT/LICENSE" || true
+            ( cd "$OUT" && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
+            tar tzf "$OUT/${NAME}.tar.gz"
+
+            cp "$BIN" "$OUT/vscode-ripgrep/bin/linux-loong64/rg"
+            chmod 755 "$OUT/vscode-ripgrep/bin/linux-loong64/rg"
+
+            {
+              echo "rg_version=${RG_TAG}"
+              echo "target=${TARGET}"
+              echo "rustc=$(rustc -vV | head -1)"
+              echo "glibc=$(ldd --version | head -1)"
+              echo "pagesize=$(getconf PAGESIZE)"
+              echo "rg_sha256=$(sha256sum "$BIN" | cut -d" " -f1)"
+            } > "$OUT/build-info.txt"
+
+            # 容器内以 root 写文件，交还属主给 runner，避免缓存与上传步骤告警
+            chown -R "${HOST_UID}:${HOST_GID}" "$OUT" 2>/dev/null || true
+            chown -R "${HOST_UID}:${HOST_GID}" "$CARGO_HOME" 2>/dev/null || true
+
+            echo "==== 完成 ===="
+            ls -lh "$OUT"
+            cat "$OUT/${NAME}.tar.gz.sha256"
+          '
+
+    - name: 上传构建产物
+      uses: actions/upload-artifact@v4
+      with:
+        name: ripgrep-loong64-${{ inputs.rg_tag }}
+        path: |
+          out/*.tar.gz
+          out/*.sha256
+          out/build-info.txt
+          out/vscode-ripgrep/bin/linux-loong64/rg
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: 写入构建摘要
+      if: always()
+      run: |
+        {
+          echo "### ripgrep loong64 构建结果"
+          echo
+          if [ -f out/build-info.txt ]; then
+            echo "| 字段 | 值 |"
+            echo "| --- | --- |"
+            while IFS="=" read -r k v; do
+              echo "| \`$k\` | \`$v\` |"
+            done < out/build-info.txt
+            echo
+            echo "产物："
+            echo
+            echo '```'
+            ls -lh out 2>/dev/null || echo "（无产物，构建失败）"
+            echo '```'
+            echo
+            echo "接入 @vscode/ripgrep：把 \`vscode-ripgrep/bin/linux-loong64/rg\` 放到"
+            echo "\`node_modules/@vscode/ripgrep/bin/linux-loong64/rg\`，并在 \`build/platforms.js\`"
+            echo "增加一条 \`{ os: \"linux\", cpu: \"loong64\", target: \"loongarch64-unknown-linux-gnu\" }\`。"
+          else
+            echo "构建失败，未生成 out/build-info.txt"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
